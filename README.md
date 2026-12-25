@@ -70,16 +70,15 @@ $response = $client->post('https://api.example.com/users', [
 |---|---|---|
 | `headers` | `array<string, string\|string[]>` | Request headers |
 | `body` | `string\|StreamInterface` | Request body |
-| `protocolVersion` | `string` | `1.0`, `1.1`, `2` or `3` |
-| `requestTarget` | `string` | Overrides the path and query of the URI |
-
+| `protocolVersion` | `string` | `1.0`, `1.1`, `2` or `3` (best available version when libcurl has no HTTP/3) |
+| `requestTarget` | `string` | Overrides the path and query of the URI; `*` and the absolute form are accepted |
 ### Errors
 
 As required by PSR-18, an HTTP error status is **not** an exception: a `404` or a `500` is returned as a normal response. Exceptions are only thrown when no response could be obtained:
 
 | Exception | Implements | When |
 |---|---|---|
-| `G\Http\Client\Exception\RequestException` | `RequestExceptionInterface` | The request is invalid (malformed URL, scheme other than http/https) |
+| `G\Http\Client\Exception\RequestException` | `RequestExceptionInterface` | The request is invalid (malformed URL, scheme other than http/https, line break in a header) or cURL refuses an option |
 | `G\Http\Client\Exception\NetworkException` | `NetworkExceptionInterface` | Network failure: DNS, connection, TLS, timeout… |
 | `G\Http\Client\Exception\ClientException` | `ClientExceptionInterface` | Parent of both; also thrown when the response cannot be parsed |
 
@@ -102,7 +101,10 @@ try {
 - **Redirects are never followed**: a `3xx` response is returned as is, with its `Location` header.
 - Interim `1xx` responses are dropped; only the final response is returned.
 - Repeated response headers (`Set-Cookie`…) are all kept.
-- When the request has a body and no `Content-Type`, cURL adds `Content-Type: application/x-www-form-urlencoded`.
+- No `Content-Type` is invented: set it when the request has a body.
+- The path is sent as it is (`/a/../b` is not reduced to `/b`), and trailer fields are ignored.
+- With `CURLOPT_ENCODING`, the body is decoded, and `Content-Encoding` and `Content-Length` are removed (PSR-18).
+- The client connects to the address it is given, private networks included: check a URL chosen by a visitor first.
 - The cURL handle is kept between requests, so connections are reused.
 
 ### cURL options
@@ -113,8 +115,8 @@ Pass extra cURL options to the handler: timeouts, proxy, CA bundle, user agent�
 use G\Http\Client\Handler\CurlHandler;
 
 $handler = new CurlHandler([
-    CURLOPT_CONNECTTIMEOUT => 5,   // default: 60
-    CURLOPT_TIMEOUT        => 30,  // default: none
+    CURLOPT_CONNECTTIMEOUT => 5,   // default: 10
+    CURLOPT_TIMEOUT        => 30,  // whole request, default: none
     CURLOPT_PROXY          => 'http://proxy.local:3128',
     CURLOPT_USERAGENT      => 'my-app/1.0',
 ]);
@@ -122,7 +124,9 @@ $handler = new CurlHandler([
 $client = new Client(new ResponseFactory(), new RequestFactory(), new StreamFactory(), $handler);
 ```
 
-The options the handler needs to build the response cannot be overridden: URL, method, headers, body, HTTP version, header/body callbacks and `CURLOPT_FOLLOWLOCATION`.
+By default, a transfer that does not receive a single byte for 60 seconds is given up, even when `CURLOPT_TIMEOUT` is longer: raise `CURLOPT_LOW_SPEED_TIME` (or set `CURLOPT_LOW_SPEED_LIMIT` to 0) for a server that takes longer to answer. A slow but regular download has no limit: set `CURLOPT_TIMEOUT` when the server is not trusted.
+
+The options the handler needs to build the response cannot be overridden: URL, protocols (http and https), method, headers, body, HTTP version, header/body callbacks and `CURLOPT_FOLLOWLOCATION`. `CURLOPT_PROTOCOLS` can only narrow the protocols, to `CURLPROTO_HTTPS` for instance.
 
 ### Custom handler
 

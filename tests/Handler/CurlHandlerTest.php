@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace G\Http\Client\Tests\Handler;
 
 use CurlHandle;
+use G\Http\Client\Exception\RequestException;
 use G\Http\Client\Handler\CurlHandler;
 use G\Http\Client\Tests\Fixtures\Request;
 use G\Http\Client\Tests\Fixtures\Response;
@@ -26,15 +27,19 @@ final class CurlHandlerTest extends TestCase
         return new class ($curlOptions) extends CurlHandler {
             /**
              * @param string[] $lines
+             * @param int|null $bodyAt Line before which the body is received
              */
-            public function parse(array $lines): ResponseInterface
+            public function parse(array $lines, ?int $bodyAt = null): ResponseInterface
             {
                 $this->emptyResponse = $this->response = new Response();
                 $this->lastHeaderName = '';
                 $ch = curl_init();
                 assert($ch instanceof CurlHandle);
 
-                foreach ($lines as $line) {
+                foreach ($lines as $index => $line) {
+                    if ($index === $bodyAt) {
+                        $this->curlWriteFunction($ch, 'body');
+                    }
                     $this->curlHeaderFunction($ch, $line . "\r\n");
                 }
 
@@ -113,15 +118,17 @@ final class CurlHandlerTest extends TestCase
         $options = $this->handler([
             CURLOPT_URL => 'http://other.test/',
             CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_FILE,
             CURLOPT_TIMEOUT => 5,
             CURLOPT_CONNECTTIMEOUT => 2,
         ])->options($request);
 
         $this->assertSame('http://example.test/path?q=1', $options[CURLOPT_URL]);
         $this->assertFalse($options[CURLOPT_FOLLOWLOCATION]);
+        $this->assertSame(CURLPROTO_HTTP | CURLPROTO_HTTPS, $options[CURLOPT_PROTOCOLS]);
         $this->assertSame(5, $options[CURLOPT_TIMEOUT]);
         $this->assertSame(2, $options[CURLOPT_CONNECTTIMEOUT]);
-        $this->assertSame(['Host: example.test'], $options[CURLOPT_HTTPHEADER]);
+        $this->assertSame(['Host: example.test', 'Content-Type:'], $options[CURLOPT_HTTPHEADER]);
         $this->assertArrayNotHasKey(CURLOPT_POSTFIELDS, $options);
     }
 
@@ -129,15 +136,91 @@ final class CurlHandlerTest extends TestCase
     {
         $options = $this->handler()->options(new Request('GET', new Uri('http://example.test/')));
 
-        $this->assertSame(60, $options[CURLOPT_CONNECTTIMEOUT]);
+        $this->assertSame(10, $options[CURLOPT_CONNECTTIMEOUT]);
+        $this->assertSame(60, $options[CURLOPT_LOW_SPEED_TIME]);
+        $this->assertSame(1, $options[CURLOPT_LOW_SPEED_LIMIT]);
         $this->assertSame(CURLPROTO_HTTP | CURLPROTO_HTTPS, $options[CURLOPT_PROTOCOLS]);
     }
 
-    public function testNonOriginFormTargetFallsBackToTheUri(): void
+    public function testProtocolsCanOnlyBeRestricted(): void
+    {
+        $request = new Request('GET', new Uri('https://example.test/'));
+        $both = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        $cases = [[CURLOPT_PROTOCOLS, CURLPROTO_HTTPS, CURLPROTO_HTTPS], [CURLOPT_PROTOCOLS, CURLPROTO_ALL, $both]];
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            $cases[] = [CURLOPT_PROTOCOLS_STR, 'HTTPS, file', CURLPROTO_HTTPS];
+            $cases[] = [CURLOPT_PROTOCOLS_STR, 'all', $both];
+        }
+
+        foreach ($cases as [$option, $value, $expected]) {
+            $options = $this->handler([$option => $value])->options($request);
+            $this->assertSame($expected, $options[CURLOPT_PROTOCOLS]);
+            $this->assertCount(1, array_intersect_key($options, array_flip(array_column($cases, 0))));
+        }
+    }
+
+    public function testNonOriginFormTargetIsSentAsItIs(): void
     {
         $request = (new Request('OPTIONS', new Uri('http://example.test/path')))->withRequestTarget('*');
 
-        $this->assertSame('http://example.test/path', $this->handler()->options($request)[CURLOPT_URL]);
+        $options = $this->handler()->options($request);
+
+        $this->assertSame('http://example.test/path', $options[CURLOPT_URL]);
+        $this->assertSame('*', $options[CURLOPT_REQUEST_TARGET]);
+    }
+
+    public function testTrailersAreIgnored(): void
+    {
+        $response = $this->handler()->parse(['HTTP/1.1 200 OK', 'X-Role: user', '', 'X-Role: admin', '']);
+
+        $this->assertSame(['user'], $response->getHeader('X-Role'));
+    }
+
+    public function testStatusLineAmongTheTrailersIsIgnored(): void
+    {
+        $response = $this->handler()->parse(['HTTP/1.1 200 OK', 'X-A: 1', '', 'HTTP/1.1 500 Error', 'X-B: 2', ''], 3);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame('1', $response->getHeaderLine('X-A'));
+        $this->assertFalse($response->hasHeader('X-B'));
+    }
+
+    public function testFoldedLineCannotStartAResponse(): void
+    {
+        $response = $this->handler()->parse(['HTTP/1.1 200 OK', 'X-Folded: first', ' HTTP/1.1 500 Error', '']);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(['first', 'HTTP/1.1 500 Error'], $response->getHeader('X-Folded'));
+    }
+
+    public function testFoldedLineCannotStartAHeader(): void
+    {
+        $response = $this->handler()->parse(['HTTP/1.1 200 OK', 'X-Folded: first', ' X-Role: admin', '']);
+
+        $this->assertFalse($response->hasHeader('X-Role'));
+        $this->assertSame(['first', 'X-Role: admin'], $response->getHeader('X-Folded'));
+    }
+
+    /**
+     * The fixtures accept anything, as a lax PSR-7 implementation would.
+     */
+    public function testRequestSmugglingIsRefused(): void
+    {
+        $uri = new Uri('http://example.test/');
+        $requests = [
+            new Request("GET / HTTP/1.1\r\nX-A: 1\r\n\r\nGET", $uri),
+            (new Request('GET', $uri))->withRequestTarget("/ HTTP/1.1\r\nX-A: 1"),
+            (new Request('GET', $uri))->withHeader('X-B', "1\r\nX-A: 1"),
+        ];
+
+        foreach ($requests as $request) {
+            try {
+                $this->handler()->options($request);
+                $this->fail('The request was accepted.');
+            } catch (RequestException $exception) {
+                $this->assertSame($request, $exception->getRequest());
+            }
+        }
     }
 
     public function testProtocolVersions(): void

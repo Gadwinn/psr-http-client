@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace G\Http\Client\Tests;
 
 use G\Http\Client\Client;
+use G\Http\Client\Exception\ClientException;
+use G\Http\Client\Exception\RequestException;
 use G\Http\Client\Handler\CurlHandler;
 use G\Http\Client\Handler\HandlerInterface;
 use G\Http\Client\Tests\Fixtures\Factory;
+use G\Http\Client\Tests\Fixtures\Response;
 use G\Http\Client\Tests\Fixtures\Stream;
 use G\Http\Client\Tests\Fixtures\Uri;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -17,6 +20,7 @@ use Psr\Http\Client\NetworkExceptionInterface;
 use Psr\Http\Client\RequestExceptionInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 
 /**
@@ -172,6 +176,94 @@ final class ClientTest extends TestCase
         $response = $this->client->sendRequest($this->request('GET', '/echo')->withProtocolVersion('1.0'));
 
         $this->assertSame('HTTP/1.0', $this->echoed($response)['protocol']);
+    }
+
+    public function testHttp3IsNotRequiredFromLibcurl(): void
+    {
+        ob_start();
+        try {
+            $response = $this->client->sendRequest(
+                $this->request('POST', '/echo')
+                    ->withProtocolVersion('3')
+                    ->withHeader('Authorization', 'Bearer abc')
+                    ->withBody(new Stream('payload'))
+            );
+        } finally {
+            $output = ob_get_clean();
+        }
+
+        $this->assertSame('', $output);
+        $this->assertSame('Bearer abc', $this->echoed($response)['headers']['authorization'] ?? null);
+        $this->assertSame('payload', $this->echoed($response)['body']);
+    }
+
+    public function testRefusedCurlOptionIsNotIgnored(): void
+    {
+        $client = new Client(
+            $this->factory,
+            $this->factory,
+            $this->factory,
+            new CurlHandler([CURLOPT_SSLVERSION => 99])
+        );
+
+        $this->expectException(RequestException::class);
+
+        $client->sendRequest($this->request('GET', '/echo'));
+    }
+
+    public function testNoContentTypeIsInvented(): void
+    {
+        $request = $this->request('POST', '/echo')->withBody(new Stream('{"a":1}'));
+        $headers = $this->echoed($this->client->sendRequest($request))['headers'];
+
+        $this->assertArrayNotHasKey('content-type', $headers);
+    }
+
+    public function testPathIsSentAsItIs(): void
+    {
+        $response = $this->client->sendRequest($this->request('GET', '/a/../b?x=1'));
+
+        $this->assertSame('/a/../b?x=1', $this->echoed($response)['target']);
+    }
+
+    public function testDecodedBodyLosesTheHeadersOfTheEncodedOne(): void
+    {
+        $client = new Client(
+            $this->factory,
+            $this->factory,
+            $this->factory,
+            new CurlHandler([CURLOPT_ENCODING => ''])
+        );
+        $response = $client->sendRequest($this->request('GET', '/gzip'));
+
+        $this->assertSame('decoded', (string) $response->getBody());
+        $this->assertFalse($response->hasHeader('Content-Encoding'));
+        $this->assertFalse($response->hasHeader('Content-Length'));
+
+        $client = new Client(
+            $this->factory,
+            $this->factory,
+            $this->factory,
+            new CurlHandler([CURLOPT_ENCODING => '', CURLOPT_HTTP_CONTENT_DECODING => false])
+        );
+        $undecoded = $client->sendRequest($this->request('GET', '/gzip'));
+
+        $this->assertSame('decoded', gzdecode((string) $undecoded->getBody()));
+        $this->assertSame('gzip', $undecoded->getHeaderLine('Content-Encoding'));
+
+        $raw = $this->client->sendRequest($this->request('GET', '/gzip'));
+        $this->assertSame('gzip', $raw->getHeaderLine('Content-Encoding'));
+        $this->assertSame('decoded', gzdecode((string) $raw->getBody()));
+    }
+
+    public function testUnwritableResponseBodyThrowsAClientException(): void
+    {
+        $body = $this->createStub(StreamInterface::class);
+        $body->method('write')->willThrowException(new RuntimeException('Disk full'));
+
+        $this->expectException(ClientException::class);
+
+        (new CurlHandler())->handle($this->request('GET', '/echo'), (new Response())->withBody($body));
     }
 
     public function testSendRequestWithRequestTarget(): void
