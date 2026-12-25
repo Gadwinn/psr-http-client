@@ -16,6 +16,12 @@ if ($path === '/cookies') {
     header('Location: /echo', true, 302);
 } elseif ($path === '/status') {
     http_response_code((int) ($_GET['code'] ?? 200));
+} elseif ($path === '/gzip') {
+    $content = (string) gzencode('decoded');
+    header('Content-Encoding: gzip');
+    header('Content-Length: ' . strlen($content));
+    echo $content;
+    return;
 }
 
 header('Content-Type: application/json');
